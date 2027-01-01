@@ -123,10 +123,12 @@
             }]
           })
         });
-        const data = await res.json();
-        if (data.error) {
-          throw new Error(`API 錯誤 (${data.error.code}): ${data.error.message}`);
-        }
+      const rawText = await.text();
+if (!res.ok) { throw new
+Error('HTTP ' + res.status +':' + rawText.slice(0,200)); }
+        const data =
+JSON.parse(rawText);if (data.error) { throw newError('API 錯誤 (' +data.error.code + '): ' +data.error.message); }
+        
         const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || JSON.stringify(data);
         outputEl.textContent = text.trim();
         statusEl.textContent = '已更新於 ' + new Date().toLocaleTimeString();
