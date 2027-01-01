@@ -8,11 +8,11 @@
     body { margin: 0; font-family: system-ui, sans-serif; background: #0f1115; color: #f3f4f6; }
     .wrap { max-width: 720px; margin: 0 auto; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
     .cam-box { position: relative; width: 100%; aspect-ratio: 4/3; background: #000; border-radius: 12px; overflow: hidden; }
-    video { width: 100%; height: 100%; object-fit: cover; }
+    video, img.preview { width: 100%; height: 100%; object-fit: contain; display: block; }
     .roi { position: absolute; left: 8%; right: 8%; top: 55%; height: 32%; border: 2px solid #38bdf8; border-radius: 8px; pointer-events: none; }
     .row { display: flex; flex-wrap: wrap; gap: 8px; }
     input, button, select { padding: 10px 12px; border-radius: 8px; border: 1px solid #334155; background: #1e293b; color: #fff; font-size: 14px; }
-    button { background: #0284c7; border: none; font-weight: 600; cursor: pointer; }
+    button, label.btn { background: #0284c7; border: none; font-weight: 600; cursor: pointer; padding: 10px 12px; border-radius: 8px; color: #fff; font-size: 14px; display: inline-flex; align-items: center; }
     button.secondary { background: #334155; }
     .out { background: #161b22; border: 1px solid #30363d; border-radius: 12px; padding: 12px; min-height: 90px; white-space: pre-wrap; line-height: 1.6; }
     .hint { font-size: 12px; color: #94a3b8; }
@@ -28,10 +28,13 @@
     </div>
     <div class="cam-box">
       <video id="video" autoplay playsinline muted></video>
+      <img id="preview" class="preview" style="display:none;" alt="預覽圖" />
       <div class="roi" id="roi"></div>
     </div>
     <div class="row">
       <button id="btnCam">開啟後鏡頭</button>
+      <label class="btn" for="fileInput">拍照 / 選圖翻譯</label>
+      <input id="fileInput" type="file" accept="image/*" capture="environment" style="display:none;" />
       <button id="btnOnce">拍一次翻譯</button>
       <button id="btnAuto" class="secondary">自動偵測：關</button>
       <select id="roiPos">
@@ -40,22 +43,24 @@
         <option value="8,84">全畫面</option>
       </select>
     </div>
-    <div class="hint" id="status">請先點「開啟後鏡頭」授權相機。</div>
+    <div class="hint" id="status">請點「開啟後鏡頭」或直接用「拍照 / 選圖翻譯」。</div>
     <div class="out" id="output">翻譯結果會顯示在這裡。</div>
   </div>
   <canvas id="canvas" style="display:none;"></canvas>
   <script>
     const video = document.getElementById('video');
+    const preview = document.getElementById('preview');
     const canvas = document.getElementById('canvas');
     const roi = document.getElementById('roi');
     const statusEl = document.getElementById('status');
     const outputEl = document.getElementById('output');
     const keyInput = document.getElementById('apiKey');
+    const fileInput = document.getElementById('fileInput');
 
     keyInput.value = localStorage.getItem('gemini_key') || '';
     keyInput.addEventListener('change', () => localStorage.setItem('gemini_key', keyInput.value.trim()));
 
-    let stream = null, timer = null, prevData = null, busy = false;
+    let stream = null, timer = null, prevData = null, busy = false, uploadedBase64 = null;
 
     document.getElementById('roiPos').addEventListener('change', (e) => {
       const [top, h] = e.target.value.split(',');
@@ -66,15 +71,34 @@
     document.getElementById('btnCam').addEventListener('click', async () => {
       try {
         if (stream) stream.getTracks().forEach(t => t.stop());
+        preview.style.display = 'none';
+        video.style.display = 'block';
+        uploadedBase64 = null;
         stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false });
         video.srcObject = stream;
         statusEl.textContent = '鏡頭已啟動，對準 3DS 畫面後按「拍一次翻譯」。';
       } catch (err) {
-        statusEl.textContent = '無法開啟鏡頭：' + err.message;
+        statusEl.textContent = '無法開啟鏡頭：' + err.name + ' - ' + err.message;
       }
     });
 
+    fileInput.addEventListener('change', (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const dataUrl = String(reader.result || '');
+        preview.src = dataUrl;
+        preview.style.display = 'block';
+        video.style.display = 'none';
+        uploadedBase64 = dataUrl.split(',')[1] || null;
+        translateNow(true);
+      };
+      reader.readAsDataURL(file);
+    });
+
     function captureRoiBase64() {
+      if (uploadedBase64) return { base64: uploadedBase64, imgData: null };
       if (!video.videoWidth) return null;
       const [topPct, hPct] = document.getElementById('roiPos').value.split(',').map(Number);
       const sx = Math.round(video.videoWidth * 0.08);
@@ -82,4 +106,79 @@
       const sy = Math.round(video.videoHeight * (topPct / 100));
       const sh = Math.round(video.videoHeight * (hPct / 100));
       canvas.width = 640;
-      canvas.height = Math.max(180, Math.round(640 * (sh /
+      canvas.height = Math.max(180, Math.round(640 * (sh / sw)));
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(video, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+      const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+      return { base64: canvas.toDataURL('image/jpeg', 0.75).split(',')[1], imgData };
+    }
+
+    function diffRatio(a, b) {
+      if (!a || !b || a.length !== b.length) return 1;
+      let diff = 0, samples = 0;
+      for (let i = 0; i < a.length; i += 32) {
+        diff += Math.abs(a[i] - b[i]) + Math.abs(a[i+1] - b[i+1]) + Math.abs(a[i+2] - b[i+2]);
+        samples += 3;
+      }
+      return diff / (samples * 255);
+    }
+
+    async function translateNow(force = true) {
+      const apiKey = keyInput.value.trim();
+      if (!apiKey) { statusEl.textContent = '請先在上方輸入您的 Gemini API Key。'; return; }
+      const cap = captureRoiBase64();
+      if (!cap) { statusEl.textContent = '尚未取得畫面，請點「拍照 / 選圖翻譯」或「開啟後鏡頭」。'; return; }
+      if (!force && cap.imgData && diffRatio(prevData, cap.imgData) < 0.045) return;
+      if (busy) return;
+      busy = true;
+      prevData = cap.imgData;
+      statusEl.textContent = '翻譯中...';
+      try {
+        const model = document.getElementById('model').value;
+        const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{
+              parts: [
+                { text: '你是日文遊戲翻譯器。請將圖片中的日文翻譯為台灣繁體中文，保留數值與專有名詞。只輸出簡潔譯文。' },
+                { inline_data: { mime_type: 'image/jpeg', data: cap.base64 } }
+              ]
+            }]
+          })
+        });
+        const rawText = await res.text();
+        if (!res.ok) {
+          throw new Error('HTTP ' + res.status + '：' + rawText.slice(0, 200));
+        }
+        const data = JSON.parse(rawText);
+        if (data.error) {
+          throw new Error('API 錯誤 (' + data.error.code + ')：' + data.error.message);
+        }
+        const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || JSON.stringify(data);
+        outputEl.textContent = text.trim();
+        statusEl.textContent = '已更新於 ' + new Date().toLocaleTimeString();
+      } catch (err) {
+        statusEl.textContent = '錯誤提示：' + err.message;
+        outputEl.textContent = '詳細錯誤：' + err.message;
+      } finally {
+        busy = false;
+      }
+    }
+
+    document.getElementById('btnOnce').addEventListener('click', () => translateNow(true));
+    document.getElementById('btnAuto').addEventListener('click', (e) => {
+      if (timer) {
+        clearInterval(timer); timer = null;
+        e.target.textContent = '自動偵測：關';
+        e.target.classList.add('secondary');
+      } else {
+        timer = setInterval(() => translateNow(false), 2500);
+        e.target.textContent = '自動偵測：開';
+        e.target.classList.remove('secondary');
+        translateNow(true);
+      }
+    });
+  </script>
+</body>
+</html>
